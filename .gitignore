@@ -1,0 +1,30 @@
+# OS and editor
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local secrets and env files
+.env
+.env.*
+!.env.example
+*.env
+!examples/*.example
+*.local.conf
+app-health-watchdog.local.conf
+
+# Local watchdog output, if LOG_FILE or STATE_DIR is pointed at a checkout
+*.log
+*.log.old
+*.state
+*.heartbeat
+*.lock
+smart-history.tsv
+thermal-watchdog-stopped
+
+# Temp
+*.tmp
+*.bak
