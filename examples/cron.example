@@ -1,0 +1,35 @@
+# Example root crontab for linux-server-watchdogs.
+# Install the scripts first, then: sudo crontab -e
+#
+# Before you schedule these jobs, edit the placeholder container names,
+# health check URLs, and environment variables to match your host:
+#   APP_CONTAINER, VPN_CONTAINER, and the lists at the top of
+#   scripts/app-health-watchdog.sh (or an untracked local config file).
+#
+# To load overrides, copy examples/watchdogs.env.example to a root-only file
+# and source it on each line (see the commented jobs at the bottom).
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+
+# Thermal, VPN, and app-health: every 5 minutes.
+# Storage: once a day at 04:15. Pick any quiet hour.
+
+*/5 * * * * /usr/local/sbin/thermal-watchdog.sh
+*/5 * * * * /usr/local/sbin/vpn-watchdog.sh
+15 4 * * * /usr/local/sbin/storage-watchdog.sh
+*/5 * * * * /usr/local/sbin/app-health-watchdog.sh
+
+# Same jobs, sourcing an env file copied from examples/watchdogs.env.example:
+# */5 * * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/thermal-watchdog.sh
+# */5 * * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/vpn-watchdog.sh
+# 15 4 * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/storage-watchdog.sh
+# */5 * * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/app-health-watchdog.sh
+#
+# Placeholder names if you set them on the cron line instead of an env file:
+# VPN_CONTAINER=gluetun
+# APP_CONTAINER=app
+#
+# TrueNAS SCALE: add one Cron Job per script, Run As User root,
+# Command = the script path (plus any VAR=value prefixes).
