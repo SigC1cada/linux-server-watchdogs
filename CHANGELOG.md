@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. Earlier history is in the git log.
 
+## 1.3.0 - 2026-12-21
+
+### Added
+
+- `log-retention.sh`: daily 365-day retention for `SMART_HISTORY`, an optional timestamped `GUARD_LOG`, and rotated `*.log.old` watchdog logs. `--dry-run` reports what it would trim or delete and writes nothing.
+- Docker json-log check: containers without `max-size` / `max-file` whose live log exceeds 10 MiB are reported. Live json-log truncation stays off by default (`DOCKER_TRUNCATE_ENABLED=0`) because truncating a live Docker json log in place can make `docker logs --tail` hang. Prefer Docker log limits. Truncation copies the log aside and truncates in place only when that variable is set to `1`.
+
+### Changed
+
+- README, cron example, and env example document the fifth script, the 365-day default, `--dry-run`, and Docker log limits versus in-place truncation.
+- Confirmed `app-health-watchdog.sh` already uses the current health-check flow and expected-container list handling, with generic placeholders and env or local-config overrides.
+
 ## 1.2.2 - 2026-12-20
 
 ### Changed
