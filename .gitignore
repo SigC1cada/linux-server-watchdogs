@@ -24,6 +24,7 @@ app-health-watchdog.local.conf
 *.lock
 smart-history.tsv
 thermal-watchdog-stopped
+docker-log-archive/
 
 # Temp
 *.tmp

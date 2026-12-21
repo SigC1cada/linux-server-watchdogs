@@ -15,17 +15,20 @@ MAILTO=""
 
 # Thermal, VPN, and app-health: every 5 minutes.
 # Storage: once a day at 04:15. Pick any quiet hour.
+# Log retention: once a day at 04:30, after storage has written SMART history.
 
 */5 * * * * /usr/local/sbin/thermal-watchdog.sh
 */5 * * * * /usr/local/sbin/vpn-watchdog.sh
 15 4 * * * /usr/local/sbin/storage-watchdog.sh
 */5 * * * * /usr/local/sbin/app-health-watchdog.sh
+30 4 * * * /usr/local/sbin/log-retention.sh
 
 # Same jobs, sourcing an env file copied from examples/watchdogs.env.example:
 # */5 * * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/thermal-watchdog.sh
 # */5 * * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/vpn-watchdog.sh
 # 15 4 * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/storage-watchdog.sh
 # */5 * * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/app-health-watchdog.sh
+# 30 4 * * * set -a; . /etc/linux-server-watchdogs.env; set +a; /usr/local/sbin/log-retention.sh
 #
 # Placeholder names if you set them on the cron line instead of an env file:
 # VPN_CONTAINER=gluetun

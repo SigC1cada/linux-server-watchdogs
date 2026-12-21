@@ -2,9 +2,9 @@
 
 [![ShellCheck](https://github.com/SigC1cada/linux-server-watchdogs/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/SigC1cada/linux-server-watchdogs/actions/workflows/shellcheck.yml)
 
-Four Bash scripts for a TrueNAS SCALE or Linux Docker box that mostly runs unattended. They watch CPU and disk temperatures, ZFS and SMART health, VPN egress, and whether the apps you expect are actually up. When something stays wrong they log it, and the thermal and VPN scripts can stop containers or power the host off.
+Five Bash scripts for a TrueNAS SCALE or Linux Docker box that mostly runs unattended. They watch CPU and disk temperatures, ZFS and SMART health, VPN egress, and whether the apps you expect are actually up. A daily retention job trims SMART history and other timestamped logs. When something stays wrong they log it, and the thermal and VPN scripts can stop containers or power the host off.
 
-Run them from cron as root. A healthy run is quiet except for one `OK: heartbeat` line a day. Thermal, storage, and VPN alerts go to stderr, so cron mail works, and to `WEBHOOK_URL` if you set one.
+Run them from cron as root. A healthy watchdog run is quiet except for one `OK: heartbeat` line a day. Thermal, storage, and VPN alerts go to stderr, so cron mail works, and to `WEBHOOK_URL` if you set one.
 
 These were written for one unattended TrueNAS SCALE or Linux Docker server. Example names in the scripts and docs (`gluetun`, `app`, `jellyfin`, `caddy`, `tailscale`) are placeholders. Edit them to match your host before you schedule anything. Run each script with `--dry-run` first. The thermal script can power the machine off.
 
@@ -16,6 +16,7 @@ These were written for one unattended TrueNAS SCALE or Linux Docker server. Exam
 | [`storage-watchdog.sh`](scripts/storage-watchdog.sh) | ZFS pools, scrubs, SMART on SATA/SAS/NVMe | Pool not ONLINE, 80% full, I/O errors, SMART errors, NVMe wear 85%, scrub older than 35 days or stuck 3 days, SMART counters that went up since the last run | Logs a warning. Does not touch disks or pools | Daily. One WARNING line if anything failed |
 | [`vpn-watchdog.sh`](scripts/vpn-watchdog.sh) | VPN container health and the app container's public IP | App IP equals host WAN IP, VPN down or unhealthy, stale container network, missing egress IP, app IP != VPN IP | Leak: stop the app now. Other faults: wait one cycle, then restart the stack. After 3 restarts in 6 hours, stop the app | Every 5 min. stderr and webhook on WARN, ACTION, CRITICAL, ERROR, recovery |
 | [`app-health-watchdog.sh`](scripts/app-health-watchdog.sh) | TrueNAS apps, expected containers, restart counts, local HTTP checks | App not RUNNING, container missing/stopped/unhealthy/OOM-killed, restart count rose, health URL failed, Gluetun unhealthy, Tailscale not Running | Writes the log. Does not restart or stop anything | Every 5 min. Log file only |
+| [`log-retention.sh`](scripts/log-retention.sh) | SMART history TSV, optional timestamped guard log, rotated `*.log.old` files, Docker json logs | Rows or files older than 365 days. Docker json logs over 10 MiB with no Docker-level rotation | Trims history and guard logs, deletes expired `*.log.old` files. Reports oversized Docker json logs. Live json-log truncation stays off unless `DOCKER_TRUNCATE_ENABLED=1` | Daily. One summary line |
 
 Schedules match [`examples/cron.example`](examples/cron.example).
 
@@ -27,16 +28,19 @@ flowchart TD
   cron --> storage[storage-watchdog.sh]
   cron --> vpn[vpn-watchdog.sh]
   cron --> app[app-health-watchdog.sh]
+  cron --> retention[log-retention.sh]
 
   thermal --> state["/var/lib/linux-server-watchdogs"]
   storage --> state
   vpn --> state
   app --> state
+  retention --> state
 
   thermal --> alerts[stderr / webhook]
   storage --> alerts
   vpn --> alerts
   app --> logonly[log file]
+  retention --> logonly
 
   thermal --> thermalAct[stop containers or power off]
   vpn --> vpnAct[restart stack or stop app]
@@ -77,7 +81,7 @@ Each run appends one row per drive to `SMART_HISTORY` (default `$STATE_DIR/smart
 
 `date_time`, `dev`, `realloc`, `pending`, `offline_uncorr`, `reported_uncorr`, `crc`, `temp_c`, `nvme_pct_used`, `nvme_media_errors`, `selftest`
 
-Missing values are `na`. The trend check compares each drive to its last row, so a counter that is high but unchanged does not warn again from this check. The absolute SMART checks still fire. `--dry-run` reads the history and does not write it. The file is not rotated.
+Missing values are `na`. The trend check compares each drive to its last row, so a counter that is high but unchanged does not warn again from this check. The absolute SMART checks still fire. `--dry-run` reads the history and does not write it. `log-retention.sh` drops rows older than 365 days and always keeps the most recent row per drive.
 
 Some scrub schedulers skip a run when the last scrub is newer than a day threshold. This script checks scrub age itself. If it reports overdue, start one with `zpool scrub <pool>`.
 
@@ -106,13 +110,30 @@ A problem is logged when the set of problems changes, and recovery is logged onc
 
 The app, container, and URL lists sit at the top of the script. The defaults are placeholders (`gluetun`, `app`, `jellyfin` on port 8096, `caddy` on port 80, `tailscale`). You must edit those lists, or put the real names in an untracked local config file, before you schedule the script. `HEARTBEAT_HOURS` is hard-coded to 24 here.
 
+Each expected container is checked for presence, running state, health, OOM kill, and a restart count that went up since the last run. Any other container on the host is flagged unless it is in `IGNORED_CONTAINERS` or matches an ignored app name. Update `EXPECTED_CONTAINERS` when you add a container on purpose.
+
+### log-retention.sh
+
+Daily is enough. Default retention is 365 days (`RETENTION_DAYS`). The script:
+
+1. Trims `SMART_HISTORY` (default `$STATE_DIR/smart-history.tsv`). It keeps the header, keeps lines whose timestamp cannot be parsed, drops rows older than the retention window, and always keeps the most recent row per drive so the storage trend check still has a baseline.
+2. Trims `GUARD_LOG` when that variable is set. Lines are expected to start with `YYYY-MM-DD HH:MM:SS`. Lines without that timestamp stay. Leave `GUARD_LOG` unset to skip this step. Point it at a Tdarr guard log, or any similar timestamped log, if you keep one.
+3. Deletes `*.log.old` files older than the retention window in `OLD_LOG_DIRS` (default `/var/log`).
+4. Inspects Docker json logs under `DOCKER_ROOT`. Containers that already have `max-size` or `max-file` are skipped. A live json log larger than 10 MiB with no Docker-level rotation is reported.
+
+`--dry-run` prints what it would trim or delete and writes nothing.
+
+Docker log limits (`max-size` / `max-file` on the daemon or the container) are the right way to cap container logs. Live json-log truncation is disabled by default (`DOCKER_TRUNCATE_ENABLED=0`) because truncating a live Docker json log in place can make `docker logs --tail` hang for that container. The script still reports oversized logs so you can add Docker rotation. Set `DOCKER_TRUNCATE_ENABLED=1` only if you accept in-place truncation. When truncation is on, the script copies the live log aside as gzip and then truncates it in place. It never renames a live Docker log. At most two saved copies are kept per container, and saved copies older than the retention window are deleted.
+
+On a standard Docker host, `DOCKER_ROOT` defaults to `/var/lib/docker/containers`. On TrueNAS SCALE, app container logs often live under `/mnt/.ix-apps/docker/containers`. The script uses that path when the standard Docker directory is missing. Override `DOCKER_ROOT` if yours differs.
+
 ## Quick start
 
 Before you install or schedule anything, edit the placeholder container names, health check URLs, and environment variables to match your host. That includes `APP_CONTAINER`, `VPN_CONTAINER`, and the lists at the top of `app-health-watchdog.sh`. The values in this repo are examples only.
 
 ### What you need
 
-Run all four as root. SMART, Docker, and power-off need it.
+Run all five as root. SMART, Docker, log retention, and power-off need it.
 
 - Bash 4 or newer
 - `smartctl` (smartmontools) for thermal and storage
@@ -121,6 +142,7 @@ Run all four as root. SMART, Docker, and power-off need it.
 - Docker for the VPN script and for app-health container checks. Thermal uses Docker if it is there
 - `curl` and `python3` for app-health. TrueNAS app checks use `midclt`
 - `curl` or `wget` on the host and inside the VPN and app containers
+- `awk`, `find`, and GNU `date` / `stat` for log retention. `gzip` is needed only if you enable Docker json-log truncation
 
 TrueNAS SCALE has `smartctl` and `zpool`. It does not have `lm-sensors`, and `apt` is disabled, so keep the thermal-zone fallback. On Debian, Ubuntu, or Proxmox:
 
@@ -150,6 +172,7 @@ sudo install -m 755 scripts/thermal-watchdog.sh /usr/local/sbin/thermal-watchdog
 sudo install -m 755 scripts/vpn-watchdog.sh /usr/local/sbin/vpn-watchdog.sh
 sudo install -m 755 scripts/storage-watchdog.sh /usr/local/sbin/storage-watchdog.sh
 sudo install -m 755 scripts/app-health-watchdog.sh /usr/local/sbin/app-health-watchdog.sh
+sudo install -m 755 scripts/log-retention.sh /usr/local/sbin/log-retention.sh
 ```
 
 Logs default to `/var/log`. On TrueNAS, `/var/log` does not survive reboot. Point `LOG_FILE` at the pool if you want to keep them.
@@ -168,7 +191,7 @@ WEBHOOK_URL='https://discord.com/api/webhooks/YOUR_ID/YOUR_TOKEN' /mnt/<pool>/sc
 
 On a normal crontab, set the variables above the jobs, or source the env file in each line (see the cron example).
 
-`STATE_DIR` and `LOG_FILE` apply to all four scripts. The rest of this table is for thermal, storage, and VPN:
+`STATE_DIR` and `LOG_FILE` apply to all five scripts. The rest of this table is for thermal, storage, and VPN:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -186,6 +209,8 @@ Storage: `POOL_CAP_WARN` (80), `NVME_WEAR_WARN` (85), `SCRUB_MAX_AGE_DAYS` (35, 
 
 App-health: `LOG_FILE`, `STATE_DIR`, `VPN_CONTAINER`, `VPN_APP_CONTAINER` (`app`), `VPN_APP_HEALTH_URL` (`http://127.0.0.1:8080/`), `TAILSCALE_CONTAINER`, `EXPECTED_CONTAINERS`, `IGNORED_APPS`, `IGNORED_CONTAINERS`, and `HEALTH_URLS`. Edit the lists in the script, in the environment, or in the untracked local config file.
 
+Log retention: `RETENTION_DAYS` (365), `SMART_HISTORY` (`$STATE_DIR/smart-history.tsv`), `GUARD_LOG` (unset), `OLD_LOG_DIRS` (`/var/log`), `DOCKER_ROOT` (auto: `/var/lib/docker/containers`, or `/mnt/.ix-apps/docker/containers` on TrueNAS SCALE), `DOCKER_ARCHIVE` (`$STATE_DIR/docker-log-archive`), `DOCKER_MAX_BYTES` (10 MiB), `DOCKER_KEEP_COPIES` (2), `DOCKER_TRUNCATE_ENABLED` (`0`).
+
 ### Dry-run, then cron
 
 Edit the placeholders first. Then dry-run each script and only schedule it after the dry-run output matches your host.
@@ -195,6 +220,7 @@ sudo /usr/local/sbin/thermal-watchdog.sh --dry-run
 sudo /usr/local/sbin/vpn-watchdog.sh --dry-run
 sudo /usr/local/sbin/storage-watchdog.sh --dry-run
 sudo /usr/local/sbin/app-health-watchdog.sh --dry-run
+sudo /usr/local/sbin/log-retention.sh --dry-run
 ```
 
 A healthy thermal dry-run looks like:
@@ -203,13 +229,14 @@ A healthy thermal dry-run looks like:
 DRY-RUN OK (stage=normal): CPU=39C sda=35C sdb=39C nvme0n1=42C
 ```
 
-VPN dry-run prints the VPN IP, app IP, and host WAN IP, and `no leak`. App-health prints `OK: all N checks pass` when everything is up.
+VPN dry-run prints the VPN IP, app IP, and host WAN IP, and `no leak`. App-health prints `OK: all N checks pass` when everything is up. Log retention prints one `DRY-RUN retention 365d:` summary line.
 
 ```cron
 */5 * * * * /usr/local/sbin/thermal-watchdog.sh
 */5 * * * * /usr/local/sbin/vpn-watchdog.sh
 15 4 * * * /usr/local/sbin/storage-watchdog.sh
 */5 * * * * /usr/local/sbin/app-health-watchdog.sh
+30 4 * * * /usr/local/sbin/log-retention.sh
 ```
 
 Full example: [`examples/cron.example`](examples/cron.example).
@@ -220,7 +247,7 @@ If Jellyfin (or anything else) runs as a systemd unit instead of a container, th
 
 ## Alerts, heartbeat, logs
 
-A healthy run writes nothing and prints nothing, except the daily heartbeat. Cron mail then only fires when thermal, storage, or VPN has something to say.
+A healthy watchdog run writes nothing and prints nothing, except the daily heartbeat. Cron mail then only fires when thermal, storage, or VPN has something to say. `log-retention.sh` writes one summary line each day.
 
 On those three scripts, `ALERT_STDERR` defaults to `true`. Alert lines go to stderr with the same timestamp as the log. Lines that start with `OK` or `DRY-RUN` are not alerts. `--dry-run` prints on stdout only.
 
@@ -232,9 +259,9 @@ If `WEBHOOK_URL` is set, an alert (not a dry run) sends one POST:
 | `hooks.slack.com/` | JSON `{"text":"..."}` |
 | Anything else, including ntfy.sh | Plain text |
 
-The message starts with the hostname and script name. App-health does not use stderr alerts or webhooks.
+The message starts with the hostname and script name. App-health and log-retention do not use stderr alerts or webhooks.
 
-Each script writes `OK: heartbeat (...)` every `HEARTBEAT_HOURS` (24 by default, 10 minute grace for cron jitter). Heartbeats are not alerts. If the log has no recent heartbeat, cron stopped, the script died before logging, or the box was down:
+Each watchdog writes `OK: heartbeat (...)` every `HEARTBEAT_HOURS` (24 by default, 10 minute grace for cron jitter). Heartbeats are not alerts. If the log has no recent heartbeat, cron stopped, the script died before logging, or the box was down:
 
 ```bash
 find /var/log -name '*-watchdog.log' -mmin +1500
@@ -246,8 +273,9 @@ find /var/log -name '*-watchdog.log' -mmin +1500
 | `/var/log/vpn-watchdog.log` | vpn-watchdog.sh |
 | `/var/log/storage-watchdog.log` | storage-watchdog.sh |
 | `/var/log/app-health-watchdog.log` | app-health-watchdog.sh |
+| `/var/log/log-retention.log` | log-retention.sh |
 
-Keep `STATE_DIR` root-owned. Each script takes a non-blocking lock there so a slow run does not overlap the next tick. `--dry-run` does not write a heartbeat.
+Keep `STATE_DIR` root-owned. Each script takes a non-blocking lock there so a slow run does not overlap the next tick. `--dry-run` does not write a heartbeat. Log retention `--dry-run` also leaves `LOG_FILE` unchanged.
 
 ## Notes
 
@@ -256,7 +284,8 @@ Keep `STATE_DIR` root-owned. Each script takes a non-blocking lock there so a sl
 - Healthy runs stay quiet. The heartbeat is how you tell the job is still running. App-health logs a problem set only when it changes.
 - Thermal waits for two redline samples before stopping containers, uses lower "safe" temps before restart, and powers off if the box stays hot.
 - A confirmed VPN leak stops the app on the first match. Other VPN faults get a few restarts, then the app is stopped.
-- Storage only warns. The SMART history is there so a counter that is climbing shows up even if the disk still says PASSED.
+- Storage only warns. The SMART history is there so a counter that is climbing shows up even if the disk still says PASSED. Daily retention keeps 365 days of that history and the latest row per drive.
+- Cap Docker container logs with `max-size` and `max-file`. Leave `DOCKER_TRUNCATE_ENABLED=0` unless you accept in-place json-log truncation.
 - No extra daemon. Cron plus Bash, `smartctl`, and whatever of `zpool`, `sensors`, Docker, and `curl` the checks need.
 
 ## License
