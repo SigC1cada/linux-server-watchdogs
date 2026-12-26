@@ -89,7 +89,7 @@ Some scrub schedulers skip a run when the last scrub is newer than a day thresho
 
 ### vpn-watchdog.sh
 
-Defaults are containers `gluetun` and `app`. Those names are placeholders. Set `VPN_CONTAINER` and `APP_CONTAINER` to the containers on your host. If the app is already stopped, the script leaves it stopped. After a leak it does not start the app again.
+Defaults are containers `gluetun` and `app`. Those names are placeholders. Set `VPN_CONTAINER` and `APP_CONTAINER` to the containers on your host. If the app container is left in `created` or `exited`, for example when a heal recreates it while the VPN container is unhealthy during a WAN outage and Compose then refuses to start it, the script starts it with `docker start` once the VPN container is running and healthy (or has no healthcheck). While the VPN container is down or unhealthy it waits and does not try to start the app. These starts count toward the same limit of 3 heals in 6 hours. If this watchdog stopped the app itself, after a leak or after reaching the heal limit, it records that in its state file and leaves the app stopped until someone starts it again. `--dry-run` only reports that it would start the app.
 
 1. If the app's IPv4 address matches the host WAN address, stop the app with `docker stop -t 15`. No second sample.
 2. Other problems (VPN down or unhealthy, app stuck on an old container network, no egress IP, app IP different from VPN IP): first hit waits one cycle. Second hit restarts. With Compose labels it runs `docker compose restart` on the VPN service, then `up -d --force-recreate` on the app. Without Compose it restarts both containers, 10 seconds apart.
