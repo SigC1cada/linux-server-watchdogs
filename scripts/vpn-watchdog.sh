@@ -152,6 +152,7 @@ fetch_container_ip() {
 STRIKES=0
 HEAL_COUNT=0
 WINDOW_START=0
+HOLD=0
 # Parse assignments only. Never source the file: it lives in STATE_DIR and this script runs as root.
 if [ -f "$STATE_FILE" ]; then
   while IFS='=' read -r key value; do
@@ -165,6 +166,9 @@ if [ -f "$STATE_FILE" ]; then
       WINDOW_START)
         [[ "$value" =~ ^[0-9]+$ ]] && WINDOW_START=$((10#$value))
         ;;
+      HOLD)
+        [[ "$value" =~ ^[01]$ ]] && HOLD=$((10#$value))
+        ;;
     esac
   done < "$STATE_FILE"
 fi
@@ -175,6 +179,7 @@ save_state() {
 STRIKES=$STRIKES
 HEAL_COUNT=$HEAL_COUNT
 WINDOW_START=$WINDOW_START
+HOLD=$HOLD
 STATEEOF
 }
 
@@ -187,11 +192,57 @@ fi
 VPN_RUNNING=$(docker inspect -f '{{.State.Running}}' "$VPN_CONTAINER" 2>/dev/null || echo "missing")
 APP_RUNNING=$(docker inspect -f '{{.State.Running}}' "$APP_CONTAINER" 2>/dev/null || echo "missing")
 
+APP_STATUS=$(docker inspect -f '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || echo "missing")
+
+# Recover a dependent container left in Created or Exited.
+# Example: a heal recreates the app container while the VPN container is still unhealthy
+# (WAN/ISP outage). Compose then refuses to start the app ("dependency failed to start:
+# VPN container is unhealthy") and leaves it in Created. Nothing starts it after the VPN
+# recovers, and the checks below skip any app that is not running.
+# Only start it once the VPN container is running and healthy (or has no healthcheck),
+# so a real WAN/VPN outage never causes repeated start attempts. Starts share the
+# heal budget (MAX_HEALS_PER_WINDOW) to avoid thrashing.
+if [ "$APP_STATUS" = "created" ] || [ "$APP_STATUS" = "exited" ]; then
+  VPN_HEALTH=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$VPN_CONTAINER" 2>/dev/null || echo "missing")
+  if [ "$HOLD" -eq 1 ]; then
+    if [ "$DRY_RUN" = "--dry-run" ]; then
+      log "DRY-RUN INFO: $APP_CONTAINER is $APP_STATUS but was stopped by this watchdog (leak or heal limit); leaving it stopped"
+    fi
+    heartbeat "$APP_CONTAINER $APP_STATUS; held stopped by watchdog"
+  elif [ "$VPN_RUNNING" = "true" ] && { [ "$VPN_HEALTH" = "healthy" ] || [ "$VPN_HEALTH" = "none" ]; }; then
+    if [ "$HEAL_COUNT" -ge "$MAX_HEALS_PER_WINDOW" ]; then
+      log "ERROR: $APP_CONTAINER is $APP_STATUS while $VPN_CONTAINER is healthy, but reached max $MAX_HEALS_PER_WINDOW heals in $((HEAL_WINDOW_SECS/3600))h - not starting it again"
+      heartbeat "$APP_CONTAINER $APP_STATUS; start limit reached"
+      exit 0
+    fi
+    if [ "$DRY_RUN" = "--dry-run" ]; then
+      log "DRY-RUN ACTION: $APP_CONTAINER is $APP_STATUS and $VPN_CONTAINER is running/$VPN_HEALTH - would start $APP_CONTAINER"
+      exit 0
+    fi
+    HEAL_COUNT=$((HEAL_COUNT + 1))
+    save_state
+    log "ACTION (heal $HEAL_COUNT/$MAX_HEALS_PER_WINDOW): $APP_CONTAINER is $APP_STATUS while $VPN_CONTAINER is running/$VPN_HEALTH - starting $APP_CONTAINER"
+    if docker start "$APP_CONTAINER" >> "$LOG_FILE" 2>&1; then
+      sleep 5
+      APP_STATUS=$(docker inspect -f '{{.State.Status}}' "$APP_CONTAINER" 2>/dev/null || echo "missing")
+      log "OK: start requested for $APP_CONTAINER; current state=$APP_STATUS"
+    else
+      log "ERROR: docker start $APP_CONTAINER failed (state was $APP_STATUS)"
+    fi
+  else
+    if [ "$DRY_RUN" = "--dry-run" ]; then
+      log "DRY-RUN INFO: $APP_CONTAINER is $APP_STATUS but $VPN_CONTAINER is not healthy (running=$VPN_RUNNING health=$VPN_HEALTH); waiting"
+    fi
+    heartbeat "$APP_CONTAINER $APP_STATUS; $VPN_CONTAINER running=$VPN_RUNNING health=$VPN_HEALTH; waiting"
+  fi
+  exit 0
+fi
+
 if [ "$APP_RUNNING" != "true" ]; then
   if [ "$DRY_RUN" = "--dry-run" ]; then
-    log "DRY-RUN INFO: $APP_CONTAINER is not running (state=$APP_RUNNING); nothing to guard"
+    log "DRY-RUN INFO: $APP_CONTAINER is not running (state=$APP_STATUS); nothing to guard"
   fi
-  heartbeat "$APP_CONTAINER not running (state=$APP_RUNNING); nothing to guard"
+  heartbeat "$APP_CONTAINER not running (state=$APP_STATUS); nothing to guard"
   exit 0
 fi
 
@@ -211,6 +262,7 @@ if [ -n "$HOST_IP" ] && [ -n "$APP_IP" ] && [ "$APP_IP" = "$HOST_IP" ]; then
   log "CRITICAL: VPN LEAK DETECTED! $APP_CONTAINER egress IP ($APP_IP) matches host WAN IP ($HOST_IP) - stopping $APP_CONTAINER immediately"
   if [ "$DRY_RUN" != "--dry-run" ]; then
     docker stop -t 15 "$APP_CONTAINER" >> "$LOG_FILE" 2>&1 || true
+    HOLD=1   # do not auto-start an app this watchdog stopped on purpose
   fi
   STRIKES=0
   save_state
@@ -247,6 +299,10 @@ elif [ -n "$VPN_IP" ] && [ "$APP_IP" != "$VPN_IP" ]; then
   PROBLEMS+=("IP mismatch ($APP_CONTAINER=$APP_IP vs $VPN_CONTAINER=$VPN_IP)")
 fi
 
+if [ "$HOLD" -ne 0 ]; then
+  HOLD=0   # app is running and healthy again
+fi
+
 if [ "${#PROBLEMS[@]}" -eq 0 ]; then
   if [ "$STRIKES" -gt 0 ]; then
     log "OK: VPN stack recovered ($VPN_CONTAINER=$VPN_IP $APP_CONTAINER=$APP_IP); resetting strikes"
@@ -273,6 +329,7 @@ if [ "$HEAL_COUNT" -ge "$MAX_HEALS_PER_WINDOW" ]; then
   log "ERROR: VPN stack still degraded ($PROB_STR) but reached max $MAX_HEALS_PER_WINDOW heals in $((HEAL_WINDOW_SECS/3600))h - stopping $APP_CONTAINER for safety"
   if [ "$DRY_RUN" != "--dry-run" ]; then
     docker stop -t 15 "$APP_CONTAINER" >> "$LOG_FILE" 2>&1 || true
+    HOLD=1   # do not auto-start an app this watchdog stopped on purpose
   fi
   STRIKES=0
   save_state
